@@ -75,7 +75,7 @@ class TestEngine(unittest.TestCase):
         M = 0.5 * 2.01588e-3 + 0.2 * 17.03052e-3 + 0.3 * 28.0134e-3
         self.assertAlmostEqual(r.M, M, places=6)
         self.assertAlmostEqual(r.values["rho"], 1e5 * M / (8.314462618 * 298.15), delta=0.002)
-        self.assertTrue(any("Lorentz-Berthelot" in w for w in r.warnings))
+        self.assertTrue(any("Lorentz-Berthelot" in w for w in r.warnings + r.infos))
 
     def test_h2_n2_viscosity_wilke(self):
         # H2/N2 75/25, 25 °C, 1 bar: 문헌값 약 15 µPa·s (CoolProp 기본 모델은 ~10.6)
@@ -104,6 +104,30 @@ class TestEngine(unittest.TestCase):
     def test_invalid_pressure(self):
         with self.assertRaises(ValueError):
             engine.compute([("Nitrogen", 1)], "mole", 300, -1)
+
+
+class TestBipMessage(unittest.TestCase):
+    MIX = [("Hydrogen", 50), ("Ammonia", 20), ("Nitrogen", 30)]
+
+    def test_gas_is_info_with_deviation(self):
+        r = engine.compute(self.MIX, "mole", 298.15, 10e5, phase=False)
+        self.assertAlmostEqual(r.bip_dev, 0.385, delta=0.05)
+        self.assertTrue(any("±" in n and "H2–NH3" in n for n in r.infos))
+        self.assertFalse(any("상호작용" in w for w in r.warnings))
+
+    def test_twophase_is_warning(self):
+        r = engine.compute(self.MIX, "mole", 250, 200e5, phase=False)
+        self.assertTrue(any(w.startswith("[주의] 상호작용") for w in r.warnings))
+
+    def test_known_pair_no_message(self):
+        r = engine.compute([("Methane", .9), ("Ethane", .1)], "mole", 300, 30e5, phase=False)
+        self.assertIsNone(r.bip_dev)
+        self.assertFalse(any("상호작용" in m for m in r.warnings + r.infos))
+
+    def test_transport_note_is_info(self):
+        r = engine.compute(self.MIX, "mole", 298.15, 10e5, phase=False)
+        self.assertTrue(any("수송물성" in n for n in r.infos))
+        self.assertFalse(any("수송물성" in w for w in r.warnings))
 
 
 if __name__ == "__main__":

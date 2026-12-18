@@ -104,6 +104,33 @@ def _ensure_binary_pairs(names):
     return estimated
 
 
+def _linear_rule(a, b):
+    """CoolProp 'linear' 혼합칙의 (gammaT, gammaV). betaT=betaV=1."""
+    Ta, Tb = CP.PropsSI("Tcrit", a), CP.PropsSI("Tcrit", b)
+    ra, rb = CP.PropsSI("rhomolar_critical", a), CP.PropsSI("rhomolar_critical", b)
+    gT = (Ta + Tb) / (2 * math.sqrt(Ta * Tb))
+    gV = 4 * (1 / ra + 1 / rb) / (ra ** (-1 / 3) + rb ** (-1 / 3)) ** 3
+    return gT, gV
+
+
+def bip_sensitivity(names, x, T, P, rho, est):
+    """추정 계수(Lorentz-Berthelot) 대신 linear 혼합칙을 쓸 때의 밀도 상대편차 [%].
+    두 추정 규칙의 차이로 계수 불확도를 가늠한다. 계산 실패 시 None.
+    (해당 AbstractState에만 계수를 바꾸므로 전역 설정은 그대로)"""
+    try:
+        B = CP.AbstractState("HEOS", "&".join(names))
+        B.set_mole_fractions(x)
+        for a, b in est:
+            i, j = names.index(a), names.index(b)
+            gT, gV = _linear_rule(a, b)
+            B.set_binary_interaction_double(i, j, "gammaT", gT)
+            B.set_binary_interaction_double(i, j, "gammaV", gV)
+        B.update(CP.PT_INPUTS, P, T)
+        return abs(B.rhomass() - rho) / rho * 100
+    except Exception:
+        return None
+
+
 
 # --------------------------------------------------------------- 기체 혼합물 수송물성
 P_DILUTE = 1.0   # Pa, 희박기체 기준 압력
@@ -169,6 +196,8 @@ class Result:
         self.mole_fractions = []  # [(name, x)]
         self.mass_fractions = []  # [(name, w)]
         self.warnings = []
+        self.infos = []           # 계산 방법 등 참고 사항 (주의가 아닌 설명)
+        self.bip_dev = None       # 상호작용 계수 추정에 따른 밀도 편차 [%]
         self.errors = {}          # 키 -> 실패 사유
         self.M = None             # kg/mol
         self.phase_info = None    # phase_analysis() 결과
@@ -221,13 +250,7 @@ def compute(components, basis, T, P, phase=True):
     if P <= 0:
         raise ValueError("절대압력은 0보다 커야 합니다 (게이지압 입력 시 대기압 이하 확인).")
 
-    if len(names) > 1:
-        est = _ensure_binary_pairs(names)
-        if est:
-            pairs = ", ".join(f"{a}-{b}" for a, b in est)
-            res.warnings.append(
-                f"[주의] 상호작용 계수 데이터가 없어 추정치(Lorentz-Berthelot)를 사용한 쌍: {pairs}. "
-                "기체 영역에서는 대체로 양호하나, 액체/2상/고압 영역에서는 오차가 클 수 있습니다.")
+    est = _ensure_binary_pairs(names) if len(names) > 1 else []
 
     AS = CP.AbstractState("HEOS", "&".join(names))
     if len(names) > 1:
@@ -281,7 +304,8 @@ def compute(components, basis, T, P, phase=True):
         try:
             mu_v, la_v = _gas_mixture_transport(names, x, T, P, AS)
             mu_f, la_f = (lambda: mu_v), (lambda: la_v)
-            res.warnings.append("수송물성: Wilke(점도)·Mason-Saxena(열전도도) 기체 혼합칙 + CoolProp 고압 보정 적용.")
+            res.infos.append("수송물성 계산 방법: Wilke(점도)·Mason-Saxena(열전도도) 기체 혼합칙 + CoolProp 고밀도 보정. "
+                             "일반적인 기체 혼합물에서 대략 ±5 % 이내.")
         except Exception:
             mu_f, la_f = AS.viscosity, AS.conductivity
     else:
@@ -302,6 +326,9 @@ def compute(components, basis, T, P, phase=True):
             res.values.pop(key, None)
             res.errors[key] = "2상 영역에서 정의되지 않음"
 
+    if est and "rho" in res.values:
+        _bip_message(res, est, names, x, T, P, twophase, gas_like)
+
     res.phase_info = None
     if phase:
         try:
@@ -314,6 +341,27 @@ def compute(components, basis, T, P, phase=True):
             res.warnings.append("일부 수송물성(점도/열전도도)은 이 혼합물 조합에서 CoolProp 모델이 지원되지 않습니다.")
             break
     return res
+
+
+BIP_DEV_WARN = 1.0   # % : 이 이상이면 주의로 표시
+
+
+def _bip_message(res, est, names, x, T, P, twophase, gas_like):
+    """추정 계수 사용 안내. 현재 조건의 밀도 편차를 계산해 영향이 작으면 참고, 크면 주의로 표시."""
+    pairs = ", ".join(f"{_formula(a) or a}–{_formula(b) or b}" for a, b in est)
+    dev = bip_sensitivity(names, x, T, P, res.values["rho"], est)
+    res.bip_dev = dev
+    dev_txt = "계산 불가 (상 경계 부근)" if dev is None else f"약 ±{dev:.2g} %"
+    base = (f"상호작용 계수 문헌값이 없어 추정 혼합칙(Lorentz-Berthelot)을 쓴 성분쌍: {pairs}. "
+            f"혼합칙에 따른 밀도 차이 {dev_txt}")
+    Z = res.values.get("Z", 1.0)
+    serious = twophase or not gas_like or dev is None or dev >= BIP_DEV_WARN or Z < 0.9
+    if serious:
+        where = "2상" if twophase else ("액체" if not gas_like else "고압/비이상 기체")
+        res.warnings.append(f"[주의] {base}. {where} 영역이라 밀도 외에 이슬점·기포점, 액상 조성은 "
+                            "이보다 오차가 클 수 있습니다.")
+    else:
+        res.infos.append(f"{base} → 기체 영역이라 영향이 작습니다 (이슬점·기포점은 더 민감).")
 
 
 def density(mole_fractions, T, P):

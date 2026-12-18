@@ -453,7 +453,7 @@ class App(tk.Tk):
             self.comp_tree.insert("", "end", values=(n, f"{x * 100:.4f}", f"{w * 100:.4f}"))
         self._refresh_values()
         self._refresh_flow()
-        self._show_messages(res.warnings, R.error_messages(res))
+        self._show_messages(res.warnings, R.error_messages(res), res.infos)
 
     def _digits(self):
         try:
@@ -544,7 +544,7 @@ class App(tk.Tk):
             self.vle_tree.insert("", "end", values=row)
         self.phase_note.configure(text="\n".join("• " + n for n in R.phase_notes(res)))
 
-    def _show_messages(self, warns, errs):
+    def _show_messages(self, warns, errs, infos=()):
         self.msg.configure(state="normal")
         self.msg.delete("1.0", "end")
         for e in errs:
@@ -553,6 +553,8 @@ class App(tk.Tk):
             self.msg.insert("end", "⚠ " + w + "\n", "warn")
         if not errs and not warns:
             self.msg.insert("end", "계산 완료.\n", "info")
+        for n in infos:
+            self.msg.insert("end", "ℹ " + n + "\n", "info")
         self.msg.insert("end", "\n" + R.HS_NOTE, "info")
         self.msg.configure(state="disabled")
 

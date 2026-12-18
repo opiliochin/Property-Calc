@@ -161,6 +161,8 @@ for e in R.error_messages(res):
     st.error(e)
 for w in res.warnings:
     st.warning(w)
+for n in getattr(res, "infos", []):
+    st.caption("ℹ️ " + n)
 
 groups, flow_note = R.flow_groups(res, flow_txt, flow_unit, ref, fm, pipe_txt, pipe_unit)
 t1, t2, t3, t4 = st.tabs(["물성 결과", "상 판정 (기액)", "유량·유속", "조성 환산"])
