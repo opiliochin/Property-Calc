@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>혼합 유체 물성 계산기</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@stlite/browser@1.14.0/build/stlite.css" />
+  <style>
+    #loading { font-family: "Malgun Gothic", sans-serif; text-align: center; margin-top: 20vh; color: #444; }
+  </style>
+</head>
+<body>
+  <div id="root">
+    <div id="loading">
+      <h2>혼합 유체 물성 계산기</h2>
+      <p>계산 엔진(Python · CoolProp)을 브라우저로 불러오는 중입니다. 처음에는 수십 초 걸릴 수 있습니다.</p>
+    </div>
+  </div>
+  <noscript>이 계산기는 JavaScript가 필요합니다.</noscript>
+  <script type="module">
+    // stlite: Streamlit 앱을 Pyodide(WebAssembly Python)로 브라우저 안에서 실행. 서버 불필요.
+    // CoolProp 8.1 WebAssembly 휠(PyPI 공식 배포)을 직접 지정한다.
+    //  - Pyodide 기본 제공 CoolProp(6.6 / 7.2)은 H2 혼합물 상평형 계산이 실패하고 상 표시가 틀려 쓰지 않음.
+    //  - 8.1 cp314 휠은 stlite 1.14(Pyodide 314, Python 3.14)와 호환 (2026-12 확인).
+    const COOLPROP_WHEEL =
+      "https://files.pythonhosted.org/packages/46/b1/09f6ba4114e3545a56539c3ce69bfa00d6e46c10410bcb09235f63b3426d/" +
+      "coolprop-8.1.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl";
+    import { mount } from "https://cdn.jsdelivr.net/npm/@stlite/browser@1.14.0/build/stlite.js";
+
+    const pyFiles = ["streamlit_app.py", "engine.py", "flow.py", "pipe.py", "report.py", "units.py"];
+    mount(
+      {
+        requirements: [COOLPROP_WHEEL],
+        entrypoint: "streamlit_app.py",
+        // ?t= : 코드 갱신 후 브라우저 캐시에 남은 옛 파일을 쓰지 않도록 (파일이 작아 매번 받아도 부담 없음)
+        files: Object.fromEntries(pyFiles.map((f) => [f, { url: `./${f}?t=${Date.now()}` }])),
+        streamlitConfig: { "client.toolbarMode": "viewer" },
+      },
+      document.getElementById("root"),
+    );
+  </script>
+</body>
+</html>

@@ -17,3 +17,6 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# 로컬 도구 설정
+.claude/

@@ -12,6 +12,7 @@ from tkinter import ttk, messagebox, filedialog
 import engine
 import flow as F
 import pipe
+import report as R
 import units as U
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
@@ -31,8 +32,8 @@ DEFAULT_STATE = {
     "pipe_id": "", "pipe_unit": "mm",
 }
 MAX_COMPONENTS = engine.MAX_COMPONENTS
-PHASE_COLOR = {"V": "#1565c0", "L": "#2e7d32", "TP": "#e65100", "SC": "#6a1b9a"}
-STD_BASIS = {"ideal": "이상기체 (22.414 Nm³/kmol)", "real": "실제기체 (상태방정식)"}
+PHASE_COLOR = R.PHASE_COLOR
+STD_BASIS = R.STD_BASIS
 
 
 def load_state():
@@ -110,7 +111,6 @@ class App(tk.Tk):
         self.catalog = engine.fluid_catalog()
         self.cfg = load_state()
         self.result = None
-        self._ref_cache = {}
         self.rows = []          # [(frame, combo, entry_var)]
         self.out_rows = {}      # key -> (value_var, unit_combo, qty)
 
@@ -445,7 +445,6 @@ class App(tk.Tk):
 
         res.T, res.P = T, P
         self.result = res
-        self._ref_cache = {}
         self.cond_lbl.configure(
             text=f"조건: T = {self.T.get()} {self.T_unit.get()} ({T:.2f} K),  "
                  f"P = {self.P.get()} {self.P_unit.get()} ({P / 1e5:.5g} bar(a))")
@@ -454,10 +453,7 @@ class App(tk.Tk):
             self.comp_tree.insert("", "end", values=(n, f"{x * 100:.4f}", f"{w * 100:.4f}"))
         self._refresh_values()
         self._refresh_flow()
-        names = {k: n for k, n, _ in engine.PROPERTIES}
-        errs = [f"{names.get(k, k)}: 계산 불가 ({v})" for k, v in res.errors.items()
-                if k not in ("Tc", "Pc") and "2상" not in v]
-        self._show_messages(res.warnings, errs)
+        self._show_messages(res.warnings, R.error_messages(res))
 
     def _digits(self):
         try:
@@ -465,14 +461,11 @@ class App(tk.Tk):
         except (tk.TclError, ValueError):
             return 6
 
+    def _fm(self):
+        return R.Formatter(self.cfg["units"], self._digits())
+
     def _fmt(self, v):
-        d = self._digits()
-        if v == 0:
-            return "0"
-        a = abs(v)
-        if 1e-4 <= a < 10 ** d:
-            return f"{v:.{d}g}"
-        return f"{v:.{d - 1}e}"
+        return self._fm().num(v)
 
     def _clear_outputs(self):
         for var, cb, q in self.out_rows.values():
@@ -488,19 +481,9 @@ class App(tk.Tk):
             return
         self._refresh_flow()
         self._refresh_phase()
+        fm = self._fm()
         for key, (var, cb, qty) in self.out_rows.items():
-            if key in res.values:
-                v = res.values[key]
-                if key == "phase" and res.phase_info:
-                    var.set(engine.VERDICT_KO[res.phase_info["verdict"]])
-                elif qty is None:
-                    var.set(v)
-                else:
-                    var.set(self._fmt(U.get(qty, cb.get()).from_si(v, res.M)))
-            elif key in res.errors:
-                var.set("— " + ("2상 영역에서 정의되지 않음" if "2상" in res.errors[key] else "계산 불가"))
-            else:
-                var.set("")
+            var.set(R.property_value(res, key, qty, cb.get() if cb is not None else "", fm))
 
     # ------------------------------------------------------------------ 유량
     def _std_basis_key(self):
@@ -509,87 +492,19 @@ class App(tk.Tk):
                 return k
         return "ideal"
 
-    def _ref_density(self, key):
-        """표준상태 밀도. 실제기체 기준이면 상태방정식, 실패/비기체면 이상기체로 대체"""
-        res = self.result
-        if self._std_basis_key() == "ideal":
-            return F.ideal_ref_density(res.M, key)
-        if key not in self._ref_cache:
-            _, T, P = F.REFS[key]
-            try:
-                rho, ph = engine.density(res.mole_fractions, T, P)
-                gas = ph in (engine.CP.iphase_gas, engine.CP.iphase_supercritical_gas,
-                             engine.CP.iphase_supercritical)
-                self._ref_cache[key] = (rho, None if gas else "기준상태에서 기체가 아님")
-            except Exception:
-                self._ref_cache[key] = (F.ideal_ref_density(res.M, key), "계산 실패 → 이상기체 값 사용")
-        return self._ref_cache[key][0]
+    def _ref(self):
+        """표준상태 밀도 계산기 (결과·기준이 바뀌면 새로 만듦)"""
+        key = self._std_basis_key()
+        r = getattr(self, "_ref_obj", None)
+        if r is None or r.res is not self.result or r.std_key != key:
+            r = self._ref_obj = R.RefDensity(self.result, key)
+        return r
 
     def _flow_rows(self):
-        """[(그룹명, [(단위, 값문자열)])] 또는 (None, 안내문)"""
-        res = self.result
-        if res is None:
+        if self.result is None:
             return None, "계산 후 표시됩니다."
-        txt = self.flow_val.get().strip()
-        if not txt:
-            return None, "왼쪽 ③에 유량을 입력하면 모든 유량 단위로 환산됩니다."
-        try:
-            v = float(txt)
-        except ValueError:
-            return None, f"유량 '{txt}'이(가) 숫자가 아닙니다."
-        ctx = F.FlowContext(res.M, res.values.get("rho"), self._ref_density)
-        try:
-            mdot = ctx.to_kg_s(v, self.flow_unit.get())
-        except Exception as e:
-            return None, f"환산 불가: {e}"
-        groups = []
-        for kind, gname in F.GROUPS:
-            if kind == "std":
-                gname += " — " + ("이상기체 기준" if self._std_basis_key() == "ideal" else "실제기체 기준")
-            items = []
-            for label in F.labels():
-                if F.unit_info(label)[1] != kind:
-                    continue
-                try:
-                    items.append((label, self._fmt(ctx.from_kg_s(mdot, label))))
-                except Exception:
-                    items.append((label, "— 계산 불가"))
-            groups.append((gname, items))
-        pg = self._pipe_group(mdot)
-        if pg:
-            groups.insert(0, pg)
-        return groups, None
-
-    def _pipe_group(self, mdot):
-        txt = self.pipe_id.get().strip()
-        if not txt:
-            return None
-        res = self.result
-        try:
-            D = pipe.to_m(float(txt), self.pipe_unit.get())
-            twophase = res.phase_info and res.phase_info.get("verdict") == "TP"
-            r = pipe.velocity(mdot, res.values.get("rho"), D,
-                              None if twophase else res.values.get("mu"),
-                              None if twophase else res.values.get("w"))
-        except Exception as e:
-            return ("배관 유속", [("계산 불가", str(e))])
-        f = self._fmt
-        items = [
-            ("내경 D", f"{f(D * 1000)} mm  ({f(D / 0.0254)} in)"),
-            ("단면적 A", f"{f(r['A'])} m²"),
-            ("실제 체적유량 Q", f"{f(r['Q'] * 3600)} m³/h"),
-            ("유속 v", f"{f(r['v'])} m/s  ({f(r['v'] / 0.3048)} ft/s)"),
-            ("질량유속 G", f"{f(r['G'])} kg/m²·s"),
-            ("운동량 ρv²", f"{f(r['rho_v2'])} Pa (kg/m·s²)"),
-        ]
-        if "Re" in r:
-            items.append(("레이놀즈 수 Re", f"{f(r['Re'])}  → {r['regime']}"))
-        if "Mach" in r and res.phase_info and res.phase_info.get("verdict") in ("V", "SC"):
-            items.append(("마하 수 v/a", f(r["Mach"])))
-        title = f"배관 유속 (내경 {txt} {self.pipe_unit.get()})"
-        if twophase:
-            title += " — 2상 균질류 가정(평균 밀도), Re 미산정"
-        return (title, items)
+        return R.flow_groups(self.result, self.flow_val.get(), self.flow_unit.get(), self._ref(),
+                             self._fm(), self.pipe_id.get(), self.pipe_unit.get())
 
     def _refresh_flow(self):
         if not hasattr(self, "flow_tree"):
@@ -597,22 +512,12 @@ class App(tk.Tk):
         self.flow_tree.delete(*self.flow_tree.get_children())
         groups, note = self._flow_rows()
         if groups is None:
+            if note.startswith("유량을 입력"):
+                note = "왼쪽 ③에 " + note
             self.flow_info.configure(text=note)
             return
-        res = self.result
-        info = (f"입력: {self.flow_val.get()} {self.flow_unit.get()}   |   운전 밀도 ρ = "
-                f"{self._fmt(res.values['rho']) if 'rho' in res.values else '-'} kg/m³,  "
-                f"M = {res.M * 1000:.4f} g/mol")
-        notes = []
-        if "2상" in str(res.values.get("phase", "")):
-            notes.append("2상 영역: 실제 체적유량은 기액 평균 밀도 기준입니다.")
-        for key, (_, why) in getattr(self, "_ref_cache", {}).items():
-            if why and self._std_basis_key() == "real":
-                notes.append(f"표준상태 {F.REFS[key][0]}: {why}")
-        if groups and groups[0][0].startswith("배관 유속"):
-            v = dict(groups[0][1]).get("유속 v")
-            if v:
-                info += f"   |   유속 {v}"
+        info, notes = R.flow_info(self.result, self.flow_val.get(), self.flow_unit.get(),
+                                  groups, self._ref(), self._fm())
         self.flow_info.configure(text=info + ("\n" + "\n".join(notes) if notes else ""))
         sel = self.flow_unit.get()
         for gname, items in groups:
@@ -622,94 +527,22 @@ class App(tk.Tk):
                                       tags=("input",) if label == sel else ())
 
     # ------------------------------------------------------------------ 상 판정
-    def _t(self, K):
-        u = self.cfg["units"].get("temperature", "°C")
-        return f"{self._fmt(U.get('temperature', u).from_si(K))} {u}"
-
-    def _p(self, Pa):
-        u = self.cfg["units"].get("pressure", "bar(a)")
-        return f"{self._fmt(U.get('pressure', u).from_si(Pa))} {u}"
-
-    def _dT(self, K):
-        u = self.cfg["units"].get("temperature", "°C")
-        return f"{self._fmt(K * 1.8)} °F" if u in ("°F", "°R") else f"{self._fmt(K)} K"
-
-    def _phase_rows(self):
-        """[(항목, 값)] 상 판정 표"""
-        res = self.result
-        pi = res.phase_info if res else None
-        if not pi:
-            return []
-        pure = len(res.mole_fractions) == 1
-        v = pi["verdict"]
-        rows = [("판정", engine.VERDICT_KO[v]),
-                ("현재 조건", f"{self._t(res.T)},  {self._p(res.P)}")]
-        dash = "— (해당 없음/찾지 못함)"
-        if pure:
-            rows.append(("포화온도 (현재 압력)", self._t(pi["T_dew"]) if "T_dew" in pi else "— (임계압력 이상)"))
-            rows.append(("포화압력 (현재 온도)", self._p(pi["P_dew"]) if "P_dew" in pi else "— (임계온도 이상)"))
-        else:
-            rows.append(("기포점 온도 (현재 압력, 첫 기포)", self._t(pi["T_bubble"]) if "T_bubble" in pi else dash))
-            rows.append(("이슬점 온도 (현재 압력, 첫 액적)", self._t(pi["T_dew"]) if "T_dew" in pi else dash))
-            rows.append(("기포점 압력 (현재 온도)", self._p(pi["P_bubble"]) if "P_bubble" in pi else dash))
-            rows.append(("이슬점 압력 (현재 온도)", self._p(pi["P_dew"]) if "P_dew" in pi else dash))
-        if "subcool" in pi:
-            rows.append(("과냉도 (기포점까지 여유)", self._dT(pi["subcool"])))
-        if "superheat" in pi:
-            rows.append(("과열도 (이슬점까지 여유)", self._dT(pi["superheat"])))
-        if v == "TP":
-            du = self.cfg["units"].get("density", "kg/m³")
-            dens = lambda r: f"{self._fmt(U.get('density', du).from_si(r, res.M))} {du}"
-            if "vapor_frac_mol" in pi:
-                rows.append(("기상 분율 (몰 기준)", f"{self._fmt(pi['vapor_frac_mol'] * 100)} %"))
-            if "vapor_frac_mass" in pi:
-                rows.append(("기상 분율 (질량 기준)", f"{self._fmt(pi['vapor_frac_mass'] * 100)} %"))
-            if "rho_liq" in pi:
-                rows.append(("액상 밀도", dens(pi["rho_liq"])))
-                rows.append(("기상 밀도", dens(pi["rho_vap"])))
-        if "Tc" in pi:
-            rows.append(("임계온도 Tc" + ("" if pure else " (혼합물)"), self._t(pi["Tc"])))
-            rows.append(("임계압력 Pc" + ("" if pure else " (혼합물)"), self._p(pi["Pc"])))
-        return rows
-
-    def _phase_summary(self):
-        res = self.result
-        pi = res.phase_info if res else None
-        if not pi:
-            return None
-        v = pi["verdict"]
-        pure = len(res.mole_fractions) == 1
-        txt = "상 판정: " + engine.VERDICT_KO[v]
-        if "superheat" in pi:
-            txt += f"   ·   과열도 {self._dT(pi['superheat'])} ({'포화' if pure else '이슬점'} {self._t(pi['T_dew'])})"
-        elif "subcool" in pi:
-            txt += f"   ·   과냉도 {self._dT(pi['subcool'])} ({'포화' if pure else '기포점'} {self._t(pi['T_bubble'])})"
-        elif v == "TP" and "vapor_frac_mol" in pi:
-            txt += f"   ·   기상 분율 {self._fmt(pi['vapor_frac_mol'] * 100)} mol%"
-            if "vapor_frac_mass" in pi:
-                txt += f" / {self._fmt(pi['vapor_frac_mass'] * 100)} wt%"
-        return txt
-
     def _refresh_phase(self):
         self.phase_tree.delete(*self.phase_tree.get_children())
         self.vle_tree.delete(*self.vle_tree.get_children())
         res = self.result
-        summary = self._phase_summary()
+        fm = self._fm()
+        summary = R.phase_summary(res, fm)
         if not summary:
             self.badge.configure(text="", bg=self.cget("bg"))
             self.phase_note.configure(text="" if res is None else "상 판정을 계산하지 못했습니다.")
             return
-        pi = res.phase_info
-        self.badge.configure(text=summary, bg=PHASE_COLOR[pi["verdict"]])
-        for k, v in self._phase_rows():
+        self.badge.configure(text=summary, bg=PHASE_COLOR[res.phase_info["verdict"]])
+        for k, v in R.phase_rows(res, fm):
             self.phase_tree.insert("", "end", text=k, values=(v,))
-        if pi["verdict"] == "TP" and "x_liq" in pi:
-            for (n, z), xl, yv in zip(res.mole_fractions, pi["x_liq"], pi["y_vap"]):
-                self.vle_tree.insert("", "end", values=(n, f"{z * 100:.4f}", f"{xl * 100:.4f}", f"{yv * 100:.4f}"))
-        notes = list(pi.get("notes", []))
-        notes.append("판정 방법: 현재 T·P에서 상 안정성(flash) 계산 → 온도/압력을 바꿔가며 2상 경계를 탐색. "
-                     "순수 유체는 포화곡선을 직접 사용합니다.")
-        self.phase_note.configure(text="\n".join("• " + n for n in notes))
+        for row in R.vle_rows(res):
+            self.vle_tree.insert("", "end", values=row)
+        self.phase_note.configure(text="\n".join("• " + n for n in R.phase_notes(res)))
 
     def _show_messages(self, warns, errs):
         self.msg.configure(state="normal")
@@ -720,30 +553,16 @@ class App(tk.Tk):
             self.msg.insert("end", "⚠ " + w + "\n", "warn")
         if not errs and not warns:
             self.msg.insert("end", "계산 완료.\n", "info")
-        self.msg.insert("end", "\n엔탈피/엔트로피 기준상태는 CoolProp 기본값(유체별 IIR/NBP 등)이므로 "
-                               "절대값보다 차이(Δh, Δs)로 사용하세요.", "info")
+        self.msg.insert("end", "\n" + R.HS_NOTE, "info")
         self.msg.configure(state="disabled")
 
     # ------------------------------------------------------------------ 내보내기
+    # ------------------------------------------------------------------ 내보내기
     def _table(self):
-        res = self.result
-        rows = [["조건", f"T = {self.T.get()} {self.T_unit.get()}", ""],
-                ["", f"P = {self.P.get()} {self.P_unit.get()}", ""],
-                ["조성 (몰%)", ", ".join(f"{n} {x * 100:.4g}" for n, x in res.mole_fractions), ""],
-                ["조성 (질량%)", ", ".join(f"{n} {w * 100:.4g}" for n, w in res.mass_fractions), ""]]
-        for key, name, qty in engine.PROPERTIES:
-            var, cb, _ = self.out_rows[key]
-            if var.get():
-                rows.append([name, var.get(), cb.get() if cb is not None else ""])
-        for k, v in self._phase_rows():
-            rows.append(["상 판정 · " + k, v, ""])
         groups, _ = self._flow_rows()
-        if groups:
-            rows.append(["유량 입력", f"{self.flow_val.get()}", self.flow_unit.get()])
-            for gname, items in groups:
-                for label, val in items:
-                    rows.append([gname, val, label])
-        return rows
+        return R.export_rows(self.result, self._fm(),
+                             f"T = {self.T.get()} {self.T_unit.get()}", f"P = {self.P.get()} {self.P_unit.get()}",
+                             self.flow_val.get(), self.flow_unit.get(), groups)
 
     def copy_results(self):
         if not self.result:

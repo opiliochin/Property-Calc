@@ -11,7 +11,16 @@ H2 + NH3 + N2처럼 임의로 조성한 혼합 유체(최대 10성분)를 온도
 ![상 판정](docs/screenshot_phase.png)
 ![유량·유속](docs/screenshot_flow.png)
 
-## 설치 및 실행
+## 웹에서 바로 사용 (설치 불필요)
+**https://opiliochin.github.io/Property-Calc/**
+
+브라우저만 있으면 됩니다.
+- 계산은 브라우저 안에서 실행되고(Python·CoolProp을 WebAssembly로 실행), 입력값은 서버로 보내지 않습니다.
+- 처음 열 때 계산 엔진(약 30 MB)을 내려받느라 수십 초 걸립니다. 다시 열 때는 브라우저 캐시로 더 빨라집니다.
+- 기능은 데스크톱 버전과 같습니다: 물성, 상 판정, 유량 환산, 배관 유속, 단위 선택, CSV 내려받기.
+- 단위는 왼쪽 사이드바에서 바꿉니다. 바꿔도 다시 계산하지 않고 결과만 환산합니다.
+
+## 데스크톱 버전 설치 및 실행
 Python 3.9 이상이 필요합니다.
 
 ```powershell
@@ -111,7 +120,10 @@ python -m unittest discover -s tests
 ## 파일 구성
 | 파일 | 내용 |
 |---|---|
-| `app.py` | GUI (tkinter) |
+| `app.py` | 데스크톱 GUI (tkinter) |
+| `streamlit_app.py` | 웹 화면 (Streamlit). 로컬에서는 `pip install streamlit coolprop` 후 `streamlit run streamlit_app.py`로 실행합니다. |
+| `index.html` | GitHub Pages 진입 페이지. [stlite](https://github.com/whitphx/stlite)로 웹 화면을 브라우저 안에서 실행합니다. |
+| `report.py` | 결과 표시 로직 (숫자 서식, 상 판정 표, 유량·유속 표). 데스크톱과 웹이 함께 사용합니다. |
 | `engine.py` | 물성 계산과 상 판정 엔진. 다른 스크립트에서 `engine.compute([("Hydrogen", 0.5), ...], "mole", T_K, P_Pa)`로 호출할 수 있고, 상 판정 결과는 `result.phase_info`에 있습니다. |
 | `units.py` | 물성 단위 정의·변환·프리셋. 단위를 추가하려면 여기에 한 줄을 추가합니다. |
 | `flow.py` | 유량 단위 정의·환산. 단위나 기준상태를 추가하려면 `FLOW_UNITS`, `REFS`를 수정합니다. |
@@ -120,3 +132,10 @@ python -m unittest discover -s tests
 
 ## 라이선스
 CoolProp은 MIT 라이선스입니다.
+
+## 웹 버전 유지보수 메모
+- `index.html`은 CoolProp **8.1 WebAssembly 휠**(PyPI 공식 배포)을 직접 지정합니다.
+  Pyodide에 기본 포함된 CoolProp 6.6 / 7.2는 H2 혼합물의 상평형 계산이 실패하고, 기체를 액체로 표시하는 문제가 있습니다.
+- stlite 버전(1.14.0, Pyodide 314 / Python 3.14)과 휠의 Python 버전(cp314)이 맞아야 합니다. stlite를 올릴 때는 휠도 같은 Python 버전으로 바꾸세요.
+- 파이썬 파일을 추가하면 `index.html`의 `pyFiles` 목록에도 추가해야 합니다.
+
